@@ -341,32 +341,39 @@ void lancTriggerISR(int ch) {
 	uint32_t now = micros();
 	static uint32_t lastEdge = 0;
 	uint32_t gap = now - lastEdge;
-  // Reject <50 µs noise/ringing glitches on the 10m cable without resetting lastEdge
-  if (gap < 50) return;
 	lastEdge = now;
 
 	if (activeCam < 0) return;
 	LancChannel &C = lanc[ch];
 
-  // Unconditional frame-sync recovery: a long gap ALWAYS starts Byte 0,
-  // even if the previous frame missed Byte 1 and left lancState in BYTE0_STOP
-  if (gap >= FRAME_SYNC_MIN_US) {
-      if (zoomState == ZOOM_ACTIVE || zoomState == ZOOM_STOP) {
-          currentByte   = 0;
-          lancStartTime = now;
-          lancState     = BYTE0_START;
-      } else {
-          lancState     = SEARCHING_SYNC;
-      }
-      return;
-  }
+	switch (lancState) {
 
-  // Only accept Byte 1 start if it arrives within the valid Byte 0 window (~1100–1600 µs)
-  if (lancState == BYTE0_STOP && gap >= 1000 && gap <= 2000) {
-      currentByte   = 1;
-      lancStartTime = now;
-      lancState     = BYTE1_START;
-  }
+  if(zoomState == ZOOM_ACTIVE || zoomState == ZOOM_STOP) {
+		case SEARCHING_SYNC:
+			// FRAME SYNC: long gap → start of byte 0
+			if (gap >= FRAME_SYNC_MIN_US) {
+					currentByte   = 0;
+					lancStartTime = now;
+					lancState     = BYTE0_START;
+					
+			}
+			break;
+			
+		// BYTE SYNC: start of byte 1 (short gap after byte 0 stop/padding)
+		case BYTE0_STOP:
+			// After stop bit + padding, next falling edge is start of next byte
+			// No gap check needed; we already know we're inside a frame
+				currentByte = 1;
+				lancStartTime = now;
+				lancState     = BYTE1_START;
+			break;
+
+		default:
+				break;
+				
+				// We do not sync bytes 2–7 here; status reading is optional and separate		
+		}
+	}	
 }
 
 // Attach ISRs
@@ -383,32 +390,27 @@ void injectByte(uint8_t byteIndex) {
     LancChannel &C = lanc[activeCam];
 
     uint32_t t0 = lancStartTime;
-    uint8_t  b  = C.txBuf[byteIndex];
-
-    // Mask USB CDC / timer interrupts during this single 936 us byte
-    // so USB traffic cannot stretch bits into the next start edge
-    noInterrupts();
 
     for (uint8_t bitIdx = 1; bitIdx <= 8; bitIdx++) {
+
         uint32_t target = t0 + (bitIdx * BIT_TIME_US);
-        while ((int32_t)(micros() - target) < 0) {
-            // spin accurately
+        while (micros() < target) {
+            // interrupts remain enabled
         }
 
+        uint8_t b       = C.txBuf[byteIndex];
         uint8_t dataBit = (b >> (bitIdx - 1)) & 1;
-        digitalWrite(C.txPin, dataBit ? HIGH : LOW);
+
+        // Your hardware: HIGH = bus LOW, LOW = bus HIGH
+        if (dataBit == 0) {
+            digitalWrite(C.txPin, LOW);   // bus HIGH
+        } else {
+            digitalWrite(C.txPin, HIGH);    // bus LOW
+        }
     }
 
-    // Hold bit 8 for its full BIT_TIME_US before releasing for the stop bit!
-    uint32_t stopTarget = t0 + (9 * BIT_TIME_US);
-    while ((int32_t)(micros() - stopTarget) < 0) {
-        // spin until end of bit 8
-    }
-
-    // Release bus for stop bit
+    // Release bus before stop bit
     digitalWrite(C.txPin, LOW);
-
-    interrupts();
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -437,12 +439,6 @@ void processLancBitBang() {
 
     if (activeCam < 0) return;
     LancChannel &C = lanc[activeCam];
-
-    if (lancState != SEARCHING_SYNC && (micros() - lancStartTime) > 3000) {
-    lancBitBangActive = false;
-    lancState         = SEARCHING_SYNC;
-    return;
-    }
 
     switch (lancState) {
 
