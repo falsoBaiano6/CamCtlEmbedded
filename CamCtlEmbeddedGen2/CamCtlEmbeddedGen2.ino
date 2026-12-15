@@ -363,7 +363,6 @@ void lancTriggerISR(int ch) {
 			
 		// BYTE SYNC: start of byte 1 (short gap after byte 0 stop/padding)
 		case BYTE0_STOP:
-			// After stop bit + padding, next falling edge is start of next byte
 			// No gap check needed; we already know we're inside a frame
 				currentByte = 1;
 				lancStartTime = now;
@@ -396,8 +395,8 @@ void injectByte(uint8_t byteIndex) {
     for (uint8_t bitIdx = 1; bitIdx <= 8; bitIdx++) {
 
         uint32_t target = t0 + (bitIdx * BIT_TIME_US);
-        while (micros() < target) {
-            // interrupts remain enabled
+        while ((int32_t)(micros()) < target) {
+             // spin accurately
         }
 
         uint8_t b       = C.txBuf[byteIndex];
