@@ -348,9 +348,9 @@ void lancTriggerISR(int ch) {
 	if (activeCam < 0) return;
 	LancChannel &C = lanc[ch];
 
+  if(zoomState == ZOOM_ACTIVE || zoomState == ZOOM_STOP) {
 	switch (lancState) {
 
-  if(zoomState == ZOOM_ACTIVE || zoomState == ZOOM_STOP) {
 		case SEARCHING_SYNC:
 			// FRAME SYNC: long gap → start of byte 0
 			if (gap >= FRAME_SYNC_MIN_US) {
