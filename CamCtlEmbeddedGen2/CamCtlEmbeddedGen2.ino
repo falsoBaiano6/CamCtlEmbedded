@@ -394,6 +394,8 @@ void injectByte(uint8_t byteIndex) {
 
     for (uint8_t bitIdx = 1; bitIdx <= 8; bitIdx++) {
 
+        noInterrupts();
+
         uint32_t target = t0 + (bitIdx * BIT_TIME_US);
         while ((int32_t)(micros()) < target) {
              // spin accurately
@@ -408,6 +410,7 @@ void injectByte(uint8_t byteIndex) {
         } else {
             digitalWrite(C.txPin, HIGH);    // bus LOW
         }
+        interrupts();
     }
 
     // Release bus before stop bit
