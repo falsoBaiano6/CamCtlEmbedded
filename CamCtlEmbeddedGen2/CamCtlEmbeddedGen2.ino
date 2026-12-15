@@ -341,6 +341,8 @@ void lancTriggerISR(int ch) {
 	uint32_t now = micros();
 	static uint32_t lastEdge = 0;
 	uint32_t gap = now - lastEdge;
+  // Reject <50 µs noise/ringing glitches on the 10m cable without resetting lastEdge
+  if (gap < 50) return;
 	lastEdge = now;
 
 	if (activeCam < 0) return;
