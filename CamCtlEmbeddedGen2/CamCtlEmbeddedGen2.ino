@@ -35,6 +35,7 @@ line and only listens to the status information transmitted by the camera. */
 #include "Arduino.h"
 
 // ─── Host Communication Protocol constants ──────────────────────────────────────────────────────
+
 #define HostListeningCode '!'
 #define STX               '<'
 #define ETX               '>'
@@ -51,13 +52,13 @@ line and only listens to the status information transmitted by the camera. */
 #define cam3Id    '3'
 
 // ─── Command codes ─────────────
-#define CMD_PAN_LEFT    'L'
-#define CMD_PAN_RIGHT   'R'
-#define CMD_TILT_UP     'U'
-#define CMD_TILT_DOWN   'D'
-#define CMD_PAN_STOP    'S'   // release all pan/tilt for active camera
-#define CMD_LANC        'Z'
-#define CMD_LANC_STOP   'Y'  
+#define CMD_PAN_LEFT         'L'
+#define CMD_PAN_RIGHT        'R'
+#define CMD_TILT_UP          'U'
+#define CMD_TILT_DOWN        'D'
+#define CMD_PAN_STOP         'S'   // release all pan/tilt for active camera
+#define CMD_ZOOM             'Z'
+#define CMD_ZOOM_STOP        'Y'
 
 // ─── Pin assignments ─────────────────────────────────────────────────────────
 // (Pins for TILT_UP and TILT_DOWN are swapped from what's on the schematic)
@@ -86,6 +87,9 @@ line and only listens to the status information transmitted by the camera. */
 #define CAM3_TILT_UP        8
 #define NUM_CAMERAS         3
 #define NULL_PIN           -1
+
+// Global pin codes
+#define ROLE_PIN           14 
 
 // LANC constants
 
@@ -148,10 +152,25 @@ const uint8_t allPanTiltPins[] = {
   CAM3_PAN_LEFT, CAM3_PAN_RIGHT, CAM3_TILT_UP, CAM3_TILT_DOWN
 };
 
+const uint8_t rolePin = ROLE_PIN;
+bool isHost = true;
+WiFiServer server(5000);
+WiFiClient satClient;
+
 const uint8_t validCamValues[NUM_CAMERAS] = { cam1Id, cam2Id, cam3Id };
 #define NUM_COMMANDS 7
-const uint8_t validCmdValues[NUM_COMMANDS] = { CMD_PAN_LEFT, CMD_PAN_RIGHT, CMD_TILT_UP, CMD_TILT_DOWN, CMD_PAN_STOP, CMD_LANC, CMD_LANC_STOP }; 
+const uint8_t validCmdValues[NUM_COMMANDS] = { CMD_PAN_LEFT, CMD_PAN_RIGHT, CMD_TILT_UP, CMD_TILT_DOWN, CMD_PAN_STOP, CMD_ZOOM, CMD_ZOOM_STOP }; 
 volatile uint8_t lancActiveSigPin = CAM1_LANC_SIG_IN; // default = CAM1
+
+char incomingChar = '\0';
+
+const char* AP_SSID = "LANC_BRIDGE";
+const char* AP_PASS = "12345678";
+const IPAddress HOST_IP(192, 168, 4, 1);
+const uint16_t TCP_PORT = 5000;
+
+unsigned long lastWifiAttemptMs = 0;
+unsigned long lastTcpAttemptMs  = 0;
 
 // ─────────────────────────────────────────────────────────────
 // State Machine States
@@ -394,7 +413,7 @@ void injectByte(uint8_t byteIndex) {
 
     for (uint8_t bitIdx = 1; bitIdx <= 8; bitIdx++) {
 
-        noInterrupts();
+        //noInterrupts();
 
         uint32_t target = t0 + (bitIdx * BIT_TIME_US);
         while ((int32_t)(micros()) < target) {
@@ -410,7 +429,7 @@ void injectByte(uint8_t byteIndex) {
         } else {
             digitalWrite(C.txPin, HIGH);    // bus LOW
         }
-        interrupts();
+        //interrupts();
     }
 
     // Release bus before stop bit
@@ -495,7 +514,79 @@ void processLancBitBang() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// FRAME PARSING ROUTINE
+// TOP_LEVEL HOST COMM SERVICE ROUTINE
+// Call from loop(); fields incoming characters 
+// appropriately for Host or Satellite modes
+// Calls Frame parsing routine to crank the command state machine
+// ═══════════════════════════════════════════════════════════════════════════════
+void serviceComm() {
+  if (isHost) {
+    // Accept or refresh satellite connection if needed
+    if (!satClient || !satClient.connected()) {
+      WiFiClient incoming = server.available();
+      if (incoming) {
+        satClient = incoming;
+      }
+    }
+    while (Serial.available()) {
+      incomingChar = (char)Serial.read();
+      parseCmdInput();
+    }
+  } else {
+    // Satellite mode: treat TCP client identically to Serial
+    if (!satClient.connected()) {
+      satClient.connect(IPAddress(192, 168, 4, 1), 5000);
+    }
+    while (satClient.available() > 0) {
+      incomingChar = (char)satClient.read();
+      parseCmdInput();
+    }
+  }
+}
+
+void ackStartMarker() {
+  if(isHost) {
+    Serial.println(rxAckSTX);
+  } else {
+    satClient.println(rxAckSTX);  
+  }
+}
+
+void ackCameraId() {
+  if(isHost) {
+    Serial.println(rxAckCID);
+  } else {
+    satClient.println(rxAckCID);  
+  }
+}
+
+void ackCmd() {
+  if(isHost) {
+    Serial.println(rxAckCMD);
+  } else {
+    satClient.println(rxAckCMD);  
+  }
+}
+
+void ackEndMarker() {
+  if(isHost) {
+    Serial.println(rxAckETX);
+  } else {
+    satClient.println(rxAckETX);  
+  }
+}
+
+void ackDataChar() {
+  if(isHost) {
+    Serial.println(rxAckCh);
+  } else {
+    satClient.println(rxAckCh);  
+  }
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// COMMAND FRAME PARSING ROUTINE
 // Call from loop(); accumulates chars, acts on complete '<...>' frames.
 //
 // Supported frame formats:
@@ -503,25 +594,27 @@ void processLancBitBang() {
 //   <CamId Z B1 B2>      raw LANC, two hex bytes:   e.g. <1Z 28 00>
 //   (spaces in LANC frame are optional / ignored)
 // ═══════════════════════════════════════════════════════════════════════════════
-void parseSerialInput() {
-  while (Serial.available()) {
-    char c = (char)Serial.read();
-    switch (currentState) {
+void parseCmdInput() {
+  switch (currentState){
     case FrameState::IDLE:
-      if (c == STX) {
+      if (incomingChar == STX) {
         rxDataLen   = 0;
         memset(rxDataBuf, 0, sizeof(rxDataBuf));
-        Serial.println(rxAckSTX);   // ack start marker
+        // ack start marker
+        ackStartMarker();
+        // advance state
         currentState = FrameState::CID;
       }
       // anything before STX is silently ignored
       break;
 
     case FrameState::CID:
-      validCamId = isValidCamId(c);
+      validCamId = isValidCamId(incomingChar);
       if (validCamId) {
-        rxDataBuf[rxDataLen++] = c;
-        Serial.println(rxAckCID);   // ack CID
+        rxDataBuf[rxDataLen++] = incomingChar;
+        // ack camera ID
+        ackCameraId();
+        // advance state
         currentState = FrameState::CMD;
       }
       else {
@@ -530,21 +623,25 @@ void parseSerialInput() {
       break;
 
     case FrameState::CMD:
-      validCmd = isValidCmd(c);
+      validCmd = isValidCmd(incomingChar);
       if (validCmd) {
-        rxDataBuf[rxDataLen++] = c;
-        Serial.println(rxAckCMD);   // ack CID
+        rxDataBuf[rxDataLen++] = incomingChar;
+        // ack CMD
+        ackCmd();
+        // advance state machine
         currentState = FrameState::DATA;
       }
-			else {
-				currentState = FrameState::IDLE;
-			}
-			break;
+      else {
+        currentState = FrameState::IDLE;
+      }
+      break;
 
     case FrameState::DATA:
-      if (c == ETX) {
-        Serial.println(rxAckETX);   // ack end marker
-        processFrame(rxDataBuf,rxDataLen);
+      if (incomingChar == ETX) {
+        // ack end marker
+        ackEndMarker();
+        // process Command
+        processCommand(rxDataBuf,rxDataLen);
         rxDataLen = 0;
         currentState = FrameState::IDLE;
       }
@@ -552,19 +649,20 @@ void parseSerialInput() {
         // capture outgoing LANC data   
         // Buffer overflow guard
         if (rxDataLen < RX_DATA_BUF_SIZE - 1) {
-          rxDataBuf[rxDataLen++] = c;
+          rxDataBuf[rxDataLen++] = incomingChar;
           rxDataBuf[rxDataLen]   = '\0';
-          Serial.println(rxAckCh);    // ack each character received
+          // ack each character received
+          ackDataChar();
         }
       }      
       break;
     }
-  }
 }
 
-// ─── Frame processor ─────────────────────────────────────────────────────────
-// Called once a complete frame (contents between < >) has been collected.
-void processFrame(const char* buf, uint8_t len) {
+
+// ─── Command processor ─────────────────────────────────────────────────────────
+// Called once a complete command frame (contents between < >) has been collected.
+void processCommand(const char* buf, uint8_t len) {
   if (len < 2) return;   // minimum: CamId + command
 
   // --- Byte 0: camera ID ---
@@ -637,11 +735,11 @@ void processFrame(const char* buf, uint8_t len) {
 			Serial.println(rxAckCmplt);
       break;
 
-    case CMD_LANC:
+    case CMD_ZOOM:
 		
       // Expect 2 more hex bytes in buf[2..3] and buf[4..5] (spaces optional)
       // Strip spaces to collect hex chars
-			// Only applies to CAM1 or CAM2
+			// Only applies to CAM1 or CAM3
 			processLancCmd(buf, len);				
 			lancCmdReceived = true;
 			zoomStart();
@@ -649,7 +747,7 @@ void processFrame(const char* buf, uint8_t len) {
 			Serial.println(rxAckCmplt);
       break;
 			
-    case CMD_LANC_STOP:
+    case CMD_ZOOM_STOP:
 		
 			processLancCmd(buf, len);				
 		  // Intentional zoom termination:
@@ -663,6 +761,40 @@ void processFrame(const char* buf, uint8_t len) {
       break;
   }
 }
+
+void maintainSatelliteLink() {
+  // Fast path: everything is up
+  if (WiFi.status() == WL_CONNECTED && satClient.connected()) {
+    return;
+  }
+
+  // Link is down: guarantee camera zoom is stopped
+  zoomStop();
+
+  unsigned long now = millis();
+
+  // Stage A: Re-associate with Host Access Point if Wi-Fi dropped
+  if (WiFi.status() != WL_CONNECTED) {
+    if (satClient) {
+      satClient.stop(); // Release stale socket descriptor on ESP32-S3
+    }
+    if (now - lastWifiAttemptMs >= 3000) {
+      lastWifiAttemptMs = now;
+      WiFi.begin(AP_SSID, AP_PASS);
+    }
+    return; // Wait until Wi-Fi associates before attempting TCP
+  }
+
+  // Stage B: Wi-Fi is connected, re-open TCP socket to Host
+  if (!satClient.connected()) {
+    if (now - lastTcpAttemptMs >= 1000) {
+      lastTcpAttemptMs = now;
+      satClient.setConnectionTimeout(500); // Optional: cap connect() block at 500 ms
+      satClient.connect(HOST_IP, TCP_PORT);
+    }
+  }
+}
+
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // setup()
@@ -683,11 +815,12 @@ void loop() {
 		queueLancCommand(b1, b2);	
 	}
 
-	// 1. Run bit-bang engine if active
+	// Run bit-bang engine if active
 	processLancBitBang();
 
-	// 2. Service incoming USB-serial frames from host
-	parseSerialInput();
+	// Service incoming USB-serial characters from host computer 
+  // (or Wifi characters forwarded to satellite from host controller controller)
+	serviceComm();
 
 }
 
@@ -695,8 +828,22 @@ void loop() {
 // INIT ROUTINE
 // ═══════════════════════════════════════════════════════════════════════════════
 void initHardware() {
+
+  // set role (host or satellite)
+  pinMode(rolePin, INPUT_PULLUP);
+  isHost = (digitalRead(rolePin) == HIGH);   
   // --- Serial (USB virtual COM) ---
   Serial.begin(115200);
+
+  if (isHost) {
+    WiFi.beginAP("LANC_BRIDGE", "12345678");
+    server.begin();
+  } else {
+    WiFi.begin("LANC_BRIDGE", "12345678");
+    while (WiFi.status() != WL_CONNECTED) { delay(250); }
+    satClient.connect(IPAddress(192, 168, 4, 1), 5000);
+  }
+  
   delay(2500); 
   // Wait for host to open port (native USB)
   uint32_t t = millis();
