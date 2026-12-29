@@ -33,6 +33,7 @@ line and only listens to the status information transmitted by the camera. */
 #include <WiFiS3.h>
 #include <WiFiUdp.h>
 #include "Arduino.h"
+#include "bsp_api.h"
 
 // ─── Host Communication Protocol constants ──────────────────────────────────────────────────────
 
@@ -162,9 +163,8 @@ const uint8_t validCamValues[NUM_CAMERAS] = { cam1Id, cam2Id, cam3Id };
 const uint8_t validCmdValues[NUM_COMMANDS] = { CMD_PAN_LEFT, CMD_PAN_RIGHT, CMD_TILT_UP, CMD_TILT_DOWN, CMD_PAN_STOP, CMD_ZOOM, CMD_ZOOM_STOP }; 
 volatile uint8_t lancActiveSigPin = CAM1_LANC_SIG_IN; // default = CAM1
 volatile uint32_t lancStartCycles = 0;
-
-constexpr uint32_t CYCLES_PER_US = F_CPU / 1000000UL; // 48 cycles/µs on UNO R4 WiFi
-constexpr uint32_t BIT_CYCLES    = BIT_TIME_US * CYCLES_PER_US;
+volatile uint32_t frameStartMs = 0;
+volatile uint32_t frameLockoutUntilUs = 0;
 
 char incomingChar = '\0';
 
@@ -361,11 +361,13 @@ void lancTriggerISR(int ch) {
 	uint32_t now = micros();
 	static uint32_t lastEdge = 0;
 	uint32_t gap = now - lastEdge;
+	
   // Reject <50 µs noise/ringing glitches on the 10m cable without resetting lastEdge
   if (gap < 50) return;
 	lastEdge = now;
 
 	if (activeCam < 0) return;
+	
 	LancChannel &C = lanc[ch];
 
   if(zoomState == ZOOM_ACTIVE || zoomState == ZOOM_STOP) {
@@ -374,10 +376,11 @@ void lancTriggerISR(int ch) {
 		case SEARCHING_SYNC:
 			// FRAME SYNC: long gap → start of byte 0
 			if (gap >= FRAME_SYNC_MIN_US) {
-					currentByte   = 0;
-					lancStartTime = now;
+					currentByte     = 0;
+					lancStartTime   = now;
           lancStartCycles = nowCycles;
-					lancState     = BYTE0_START;
+					frameStartMs    = millis();
+					lancState       = BYTE0_START;
 					
 			}
 			break;
@@ -385,10 +388,10 @@ void lancTriggerISR(int ch) {
 		// BYTE SYNC: start of byte 1 (short gap after byte 0 stop/padding)
 		case BYTE0_STOP:
 			// No gap check needed; we already know we're inside a frame
-				currentByte = 1;
-				lancStartTime = now;
-				lancStartCycles = nowCycles;
-        lancState     = BYTE1_START;
+				currentByte       = 1;
+				lancStartTime     = now;
+				lancStartCycles   = nowCycles;
+        lancState         = BYTE1_START;
 			break;
 
 		default:
@@ -411,44 +414,36 @@ void lancTriggerISR2() { lancTriggerISR(2); }
 void injectByte(uint8_t byteIndex) {
     if (activeCam < 0) return;
     LancChannel &C = lanc[activeCam];
-
-    //uint32_t t0 = lancStartTime;
     uint8_t b = C.txBuf[byteIndex];
 
-    // Anchor to current cycle count (or capture DWT->CYCCNT in your start-bit ISR!)
-    uint32_t startCycles = lancStartCycles;
+    // Compensate for any ISR-to-injectByte entry latency (e.g., 4-8 us)
+    uint32_t elapsedUs = micros() - lancStartTime;
+    uint32_t firstWaitUs = (elapsedUs < BIT_TIME_US) ? (BIT_TIME_US - elapsedUs) : 1;
 
     noInterrupts();
 
+    // Wait out the remainder of the start bit (Bit 0)
+    R_BSP_SoftwareDelay(firstWaitUs, BSP_DELAY_UNITS_MICROSECONDS);
+
     for (uint8_t bitIdx = 1; bitIdx <= 8; bitIdx++) {
-        uint32_t targetCycles = startCycles + (bitIdx * BIT_CYCLES);
-
-        // Rollover-safe unsigned subtraction using hardware cycle counter
-        while ((uint32_t)(DWT->CYCCNT - targetCycles) > 0x80000000UL) {
-            // Spin with 20.8 ns resolution; unaffected by noInterrupts() or WiFiS3
-        }
-
         uint8_t dataBit = (b >> (bitIdx - 1)) & 1;
 
-        // hardware: HIGH = bus LOW, LOW = bus HIGH
+        // HIGH = bus LOW, LOW = bus HIGH
         if (dataBit == 0) {
             digitalWrite(C.txPin, LOW);   // bus HIGH
         } else {
-            digitalWrite(C.txPin, HIGH);    // bus LOW
+            digitalWrite(C.txPin, HIGH);  // bus LOW
         }
+
+        // Hold each data bit (Bits 1..8) for exactly 104 us
+        // Subtract ~2 us to account for digitalWrite() overhead on RA4M1
+        R_BSP_SoftwareDelay(BIT_TIME_US - 2, BSP_DELAY_UNITS_MICROSECONDS);
     }
 
-    // Hold Bit 8 for its full bit period before releasing bus for the stop bit
-    uint32_t stopTargetCycles = startCycles + (9 * BIT_CYCLES);
-    while ((uint32_t)(DWT->CYCCNT - stopTargetCycles) > 0x80000000UL) {
-        // Hold Bit 8
-    }
-
-    // Release bus before stop bit
+    // Release bus for stop bit
     digitalWrite(C.txPin, LOW);
 
     interrupts();
-
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -474,53 +469,55 @@ void readStatusBytes() {
 // Call this frequently from loop()
 // ─────────────────────────────────────────────────────────────
 void processLancBitBang() {
-
     if (activeCam < 0) return;
     LancChannel &C = lanc[activeCam];
 
     switch (lancState) {
 
     case BYTE0_START:
+    case BYTE0_DATA: {
+        // Abort if loop() arrived too late after the start bit falling edge
+        if ((uint32_t)(micros() - lancStartTime) > 60) {
+            lancBitBangActive = false;
+            lancState = SEARCHING_SYNC;
+            break;
+        }
         lancBitBangActive = true;
-        lancState         = BYTE0_DATA;
-        break;
-
-    case BYTE0_DATA:
-        if (!lancBitBangActive) return;
         injectByte(0);
         lancBitBangActive = false;
-        lancState         = BYTE0_STOP;
+        lancState = BYTE0_STOP;
         break;
+    }
 
     case BYTE0_STOP:
         // Wait for ISR to detect start of byte 1
         break;
 
     case BYTE1_START:
+    case BYTE1_DATA: {
+        if ((uint32_t)(micros() - lancStartTime) > 60) {
+            lancBitBangActive = false;
+            lancState = SEARCHING_SYNC;
+            break;
+        }
         lancBitBangActive = true;
-        lancState         = BYTE1_DATA;
-        break;
-
-    case BYTE1_DATA:
-        if (!lancBitBangActive) return;
         injectByte(1);
         lancBitBangActive = false;
-        lancState         = BYTE1_STOP;
-        break;
 
-    case BYTE1_STOP:
-        // Command complete for this frame
+        // Byte 1 complete: finish packet immediately without waiting another loop() pass
         C.cmdPending        = false;
         lancPacketComplete  = true;
+        currentByte         = 0;
 
-        // Return to SEARCHING_SYNC immediately so we see the next frame gap
-        lancState     = SEARCHING_SYNC;
-        currentByte   = 0;
-				if (zoomState == ZOOM_STOP) {
-					zoomIdle();
-				}
-					
+        // Lock out SEARCHING_SYNC for 7 ms while Bytes 2-7 finish transmitting
+        frameLockoutUntilUs = micros() + 7000UL;
+        lancState           = SEARCHING_SYNC;
+
+        if (zoomState == ZOOM_STOP) {
+            zoomIdle();
+        }
         break;
+    }
 
     case SEARCHING_SYNC:
     default:
@@ -810,6 +807,19 @@ void maintainSatelliteLink() {
   }
 }
 
+bool isSafeCommWindow() {
+    if (zoomState == ZOOM_IDLE) {
+        return true; // Zoom inactive: full speed Wi-Fi & Serial allowed
+    }
+    if (lancState != SEARCHING_SYNC) {
+        return false; // Actively inside Byte 0 or Byte 1
+    }
+    uint32_t elapsedFrameMs = millis() - frameStartMs;
+    // Bytes 0..7 finish by ~10.5 ms; next frame sync arrives around ~16.6 ms.
+    // Open a clean 4 ms window from 11 ms to 15 ms for Wi-Fi / Serial housekeeping.
+    return (elapsedFrameMs >= 11 && elapsedFrameMs <= 15);
+}
+
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // setup()
@@ -835,7 +845,9 @@ void loop() {
 
 	// Service incoming USB-serial characters from host computer 
   // (or Wifi characters forwarded to satellite from host controller controller)
-	serviceComm();
+  if (isSafeCommWindow()) {
+    serviceComm();
+  }
 
 }
 
@@ -850,14 +862,14 @@ void initHardware() {
   // --- Serial (USB virtual COM) ---
   Serial.begin(115200);
 
-  // if (isHost) {
-  //   WiFi.beginAP("LANC_BRIDGE", "12345678");
-  //   server.begin();
-  // } else {
-  //   WiFi.begin("LANC_BRIDGE", "12345678");
-  //   while (WiFi.status() != WL_CONNECTED) { delay(250); }
-  //   satClient.connect(IPAddress(192, 168, 4, 1), 5000);
-  // }
+  if (isHost) {
+    WiFi.beginAP("LANC_BRIDGE", "12345678");
+    server.begin();
+  } else {
+    WiFi.begin("LANC_BRIDGE", "12345678");
+    while (WiFi.status() != WL_CONNECTED) { delay(250); }
+    satClient.connect(IPAddress(192, 168, 4, 1), 5000);
+  }
   
   delay(2500); 
   // Wait for host to open port (native USB)
