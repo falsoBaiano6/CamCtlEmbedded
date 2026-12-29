@@ -161,6 +161,10 @@ const uint8_t validCamValues[NUM_CAMERAS] = { cam1Id, cam2Id, cam3Id };
 #define NUM_COMMANDS 7
 const uint8_t validCmdValues[NUM_COMMANDS] = { CMD_PAN_LEFT, CMD_PAN_RIGHT, CMD_TILT_UP, CMD_TILT_DOWN, CMD_PAN_STOP, CMD_ZOOM, CMD_ZOOM_STOP }; 
 volatile uint8_t lancActiveSigPin = CAM1_LANC_SIG_IN; // default = CAM1
+volatile uint32_t lancStartCycles = 0;
+
+constexpr uint32_t CYCLES_PER_US = F_CPU / 1000000UL; // 48 cycles/µs on UNO R4 WiFi
+constexpr uint32_t BIT_CYCLES    = BIT_TIME_US * CYCLES_PER_US;
 
 char incomingChar = '\0';
 
@@ -348,15 +352,12 @@ void zoomIdle()		{ zoomState = ZOOM_IDLE; }
 
 // ─── ISRs ─────────────────────────────────────────────────────────────────
 
-void testISR() {
-    digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
-}
-
 // ─────────────────────────────────────────────────────────────
 // LANC edge ISR: frame sync + byte start sync
 // Called on every falling edge of the LANC bus
 // ─────────────────────────────────────────────────────────────
 void lancTriggerISR(int ch) {
+	uint32_t nowCycles = DWT->CYCCNT; // Capture exact start-bit hardware cycle immediately
 	uint32_t now = micros();
 	static uint32_t lastEdge = 0;
 	uint32_t gap = now - lastEdge;
@@ -375,6 +376,7 @@ void lancTriggerISR(int ch) {
 			if (gap >= FRAME_SYNC_MIN_US) {
 					currentByte   = 0;
 					lancStartTime = now;
+          lancStartCycles = nowCycles;
 					lancState     = BYTE0_START;
 					
 			}
@@ -385,7 +387,8 @@ void lancTriggerISR(int ch) {
 			// No gap check needed; we already know we're inside a frame
 				currentByte = 1;
 				lancStartTime = now;
-				lancState     = BYTE1_START;
+				lancStartCycles = nowCycles;
+        lancState     = BYTE1_START;
 			break;
 
 		default:
@@ -409,31 +412,43 @@ void injectByte(uint8_t byteIndex) {
     if (activeCam < 0) return;
     LancChannel &C = lanc[activeCam];
 
-    uint32_t t0 = lancStartTime;
+    //uint32_t t0 = lancStartTime;
+    uint8_t b = C.txBuf[byteIndex];
+
+    // Anchor to current cycle count (or capture DWT->CYCCNT in your start-bit ISR!)
+    uint32_t startCycles = lancStartCycles;
+
+    noInterrupts();
 
     for (uint8_t bitIdx = 1; bitIdx <= 8; bitIdx++) {
+        uint32_t targetCycles = startCycles + (bitIdx * BIT_CYCLES);
 
-        //noInterrupts();
-
-        uint32_t target = t0 + (bitIdx * BIT_TIME_US);
-        while ((int32_t)(micros()) < target) {
-             // spin accurately
+        // Rollover-safe unsigned subtraction using hardware cycle counter
+        while ((uint32_t)(DWT->CYCCNT - targetCycles) > 0x80000000UL) {
+            // Spin with 20.8 ns resolution; unaffected by noInterrupts() or WiFiS3
         }
 
-        uint8_t b       = C.txBuf[byteIndex];
         uint8_t dataBit = (b >> (bitIdx - 1)) & 1;
 
-        // Your hardware: HIGH = bus LOW, LOW = bus HIGH
+        // hardware: HIGH = bus LOW, LOW = bus HIGH
         if (dataBit == 0) {
             digitalWrite(C.txPin, LOW);   // bus HIGH
         } else {
             digitalWrite(C.txPin, HIGH);    // bus LOW
         }
-        //interrupts();
+    }
+
+    // Hold Bit 8 for its full bit period before releasing bus for the stop bit
+    uint32_t stopTargetCycles = startCycles + (9 * BIT_CYCLES);
+    while ((uint32_t)(DWT->CYCCNT - stopTargetCycles) > 0x80000000UL) {
+        // Hold Bit 8
     }
 
     // Release bus before stop bit
     digitalWrite(C.txPin, LOW);
+
+    interrupts();
+
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -835,19 +850,23 @@ void initHardware() {
   // --- Serial (USB virtual COM) ---
   Serial.begin(115200);
 
-  if (isHost) {
-    WiFi.beginAP("LANC_BRIDGE", "12345678");
-    server.begin();
-  } else {
-    WiFi.begin("LANC_BRIDGE", "12345678");
-    while (WiFi.status() != WL_CONNECTED) { delay(250); }
-    satClient.connect(IPAddress(192, 168, 4, 1), 5000);
-  }
+  // if (isHost) {
+  //   WiFi.beginAP("LANC_BRIDGE", "12345678");
+  //   server.begin();
+  // } else {
+  //   WiFi.begin("LANC_BRIDGE", "12345678");
+  //   while (WiFi.status() != WL_CONNECTED) { delay(250); }
+  //   satClient.connect(IPAddress(192, 168, 4, 1), 5000);
+  // }
   
   delay(2500); 
   // Wait for host to open port (native USB)
   uint32_t t = millis();
   while (!Serial && (millis() - t < 5000));
+
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk; // Enable trace block
+  DWT->CYCCNT = 0;                                // Reset cycle counter
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;            // Start 48 MHz cycle counter
 
   // initialize PAN/TILT signals
 	releaseAllPanTilt();
