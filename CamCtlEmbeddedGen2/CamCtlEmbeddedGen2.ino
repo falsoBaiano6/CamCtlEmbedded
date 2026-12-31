@@ -879,10 +879,11 @@ void processCommand(const char* buf, uint8_t len) {
           // forwardFrameToSatellite() will relay the Satellite's rxAckCmplt to Serial.
           break;
 				}
-      } if (cfg.node == ZOOM_NONE || cfg.lancPort == LANC_PORT_NONE) {
-				// This should never get called if the host app is constructed properly
-  			sendAckCmplt();	// NOOP acknowledgment so PC handshake completes	
-				break;
+        if (cfg.node == ZOOM_NONE || cfg.lancPort == LANC_PORT_NONE) {
+				  // This should never get called if the host app is constructed properly
+  			  sendAckCmplt();	// NOOP acknowledgment so PC handshake completes	
+				  break;
+			  }
 			} else { 
 				// Satellite Role: safety check that this camera is assigned to Satellite
         if (cfg.node != ZOOM_SATELLITE || cfg.lancPort == LANC_PORT_NONE) {
@@ -890,7 +891,6 @@ void processCommand(const char* buf, uint8_t len) {
           break;
         }
 	    }
-	 
       
       // Select symbolic physical LANC port (0 or 2) from the single config table
       selectLancChannel(cfg.lancPort);
