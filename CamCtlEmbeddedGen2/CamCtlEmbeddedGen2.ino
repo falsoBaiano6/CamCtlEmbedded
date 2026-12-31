@@ -87,7 +87,7 @@ line and only listens to the status information transmitted by the camera. */
 #define CAM3_TILT_DOWN     15 
 #define CAM3_TILT_UP        8
 #define NUM_CAMERAS         3
-#define NULL_PIN           -1
+#define NULL_PIN           255
 
 // Global pin codes
 #define ROLE_PIN           14 
@@ -167,7 +167,6 @@ WiFiClient satClient;
 const uint8_t validCamValues[NUM_CAMERAS] = { cam1Id, cam2Id, cam3Id };
 #define NUM_COMMANDS 7
 const uint8_t validCmdValues[NUM_COMMANDS] = { CMD_PAN_LEFT, CMD_PAN_RIGHT, CMD_TILT_UP, CMD_TILT_DOWN, CMD_PAN_STOP, CMD_ZOOM, CMD_ZOOM_STOP }; 
-volatile uint8_t lancActiveSigPin = CAM1_LANC_SIG_IN; // default = CAM1
 volatile uint32_t lancStartCycles = 0;
 volatile uint32_t frameStartMs = 0;
 volatile uint32_t frameLockoutUntilUs = 0;
@@ -237,7 +236,6 @@ const CameraZoomConfig zoomConfig[NUM_CAMERAS] = {
 };
 
 volatile ZoomState zoomState = ZOOM_IDLE;
-volatile uint8_t zoomSpeed = 0x08;   // default medium speed
 	
 // ─── LANC timing ──────────────────────────────────────────────────────────────
 // LANC runs at 9600 baud → 1 bit = 104.167 µs.
@@ -251,7 +249,6 @@ volatile bool lancPacketComplete = false;
 FrameState currentState = IDLE;
 static bool validCamId = false;
 static bool validCmd = false;
-volatile bool trap = false;
 
 // ─── Bit-Bang control ───────────────────────────────────────────────────────────
 volatile LancState lancState        = SEARCHING_SYNC;
@@ -259,7 +256,7 @@ volatile uint8_t currentByte   = 0;      // 0..7
 volatile bool lancBitBangActive = false;
 volatile uint32_t lancStartTime = 0;     // start bit time for current byte
 // Optional: status buffer for bytes 2–7
-uint8_t lancStatus[8];
+//uint8_t lancStatus[8];
 
 // Pending command loaded by main loop
 
@@ -267,19 +264,18 @@ uint8_t b1 = 0;
 uint8_t b2 = 0;
 
 volatile bool    lancCmdReceived = false;   
-volatile bool    lancCmdPending = false;
-
-
-// variables tracking the LANC start timing state
-volatile bool actionComplete = false;
-
-FspTimer lancTimer;
 
 // ─── Serial receive buffer ────────────────────────────────────────────────────
 #define RX_DATA_BUF_SIZE 8
 static char  rxDataBuf[RX_DATA_BUF_SIZE];
-static uint8_t rxDataBufIdx  = 0;
 static uint8_t rxDataLen = 0;
+
+// ─────────────────────────────────────────────────────────────
+// Public API: set continuous zoom state
+// ─────────────────────────────────────────────────────────────
+void zoomStart()	{ zoomState = ZOOM_ACTIVE; }
+void zoomStop() 	{ zoomState = ZOOM_STOP; }
+void zoomIdle()		{ zoomState = ZOOM_IDLE; }
 
 // ─────────────────────────────────────────────────────────────
 // Select active channel (called by host command logic)
@@ -299,11 +295,11 @@ void selectLancChannel(int idx) {
 // ─────────────────────────────────────────────────────────────
 // Queue LANC command (bytes 0–1)
 // ─────────────────────────────────────────────────────────────
-void queueLancCommand(uint8_t b0, uint8_t b1) {
+void queueLancCommand() {
     if (activeCam < 0) return;
 
-    lanc[activeCam].txBuf[0] = b0;
-    lanc[activeCam].txBuf[1] = b1;
+    lanc[activeCam].txBuf[0] = b1;
+    lanc[activeCam].txBuf[1] = b2;
     lanc[activeCam].cmdPending = true;
     lancPacketComplete = false;
 }
@@ -325,7 +321,7 @@ void releasePanTilt(uint8_t camIdx) {
 }
 
 // Drive one pan/tilt pin LOW (all others for that camera released first)
-void actuatePanTilt(uint8_t camIdx, uint8_t pin) {
+void actuatePanTilt(uint8_t pin) {
   digitalWrite(pin, HIGH);
 }
 
@@ -371,21 +367,13 @@ void processLancCmd(const char* buf, uint8_t len) {
 
 
 
-// ─────────────────────────────────────────────────────────────
-// Public API: set continuous zoom state
-// ─────────────────────────────────────────────────────────────
-void zoomStart()	{ zoomState = ZOOM_ACTIVE; }
-void zoomStop() 	{ zoomState = ZOOM_STOP; }
-void zoomIdle()		{ zoomState = ZOOM_IDLE; }
-
-
 // ─── ISRs ─────────────────────────────────────────────────────────────────
 
 // ─────────────────────────────────────────────────────────────
 // LANC edge ISR: frame sync + byte start sync
 // Called on every falling edge of the LANC bus
 // ─────────────────────────────────────────────────────────────
-void lancTriggerISR(int ch) {
+void lancTriggerISR() {
 	uint32_t nowCycles = DWT->CYCCNT; // Capture exact start-bit hardware cycle immediately
 	uint32_t now = micros();
 	static uint32_t lastEdge = 0;
@@ -397,8 +385,6 @@ void lancTriggerISR(int ch) {
 
 	if (activeCam < 0) return;
 	
-	LancChannel &C = lanc[ch];
-
   if(zoomState == ZOOM_ACTIVE || zoomState == ZOOM_STOP) {
 	switch (lancState) {
 
@@ -432,8 +418,8 @@ void lancTriggerISR(int ch) {
 }
 
 // Attach ISRs
-void lancTriggerISR0() { lancTriggerISR(0); }
-void lancTriggerISR2() { lancTriggerISR(2); }
+void lancTriggerISR0() { lancTriggerISR(); }
+void lancTriggerISR2() { lancTriggerISR(); }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -480,15 +466,15 @@ void injectByte(uint8_t byteIndex) {
 // This does NOT affect injection timing.
 // You can call it after lancPacketComplete == true.
 // ─────────────────────────────────────────────────────────────
-void readStatusBytes() {
-    if (activeCam < 0) return;
-    LancChannel &C = lanc[activeCam];
+// void readStatusBytes() {
+    // if (activeCam < 0) return;
+    // LancChannel &C = lanc[activeCam];
 
-    // This is a simple placeholder; you can refine timing with a separate
-    // bit-level reader if you want exact status decoding later.
-    // For now, we just sample bytes 2–7 at a coarse level or skip entirely.
-    // (Real status reading would mirror injectByte() but with digitalRead.)
-}
+    // // This is a simple placeholder; you can refine timing with a separate
+    // // bit-level reader if you want exact status decoding later.
+    // // For now, we just sample bytes 2–7 at a coarse level or skip entirely.
+    // // (Real status reading would mirror injectByte() but with digitalRead.)
+// }
 
 // ─────────────────────────────────────────────────────────────
 //  Bit-bang LANC injection engine (bytes 0–1, data bits only)
@@ -830,7 +816,7 @@ void processCommand(const char* buf, uint8_t len) {
 			if (!isHost) break;
 			if(zoomState == ZOOM_IDLE) // don't actuate pan/tilt if zoom is active
 			{
-				actuatePanTilt((uint8_t)camIdx, panLeftPin[camIdx]);
+				actuatePanTilt(panLeftPin[camIdx]);
 			}
   		// Acknowledge received command
 			sendAckCmplt();
@@ -840,7 +826,7 @@ void processCommand(const char* buf, uint8_t len) {
 			if (!isHost) break;
 			if(zoomState == ZOOM_IDLE) // don't actuate pan/tilt if zoom is active
 			{
-				actuatePanTilt((uint8_t)camIdx, panRightPin[camIdx]);
+				actuatePanTilt(panRightPin[camIdx]);
 			}
   		// Acknowledge received command
 			sendAckCmplt();
@@ -850,7 +836,7 @@ void processCommand(const char* buf, uint8_t len) {
 			if (!isHost) break;
 			if(zoomState == ZOOM_IDLE) // don't actuate pan/tilt if zoom is active
 			{
-				actuatePanTilt((uint8_t)camIdx, tiltUpPin[camIdx]);
+				actuatePanTilt(tiltUpPin[camIdx]);
 			}
   		// Acknowledge received command
 			sendAckCmplt();
@@ -860,14 +846,13 @@ void processCommand(const char* buf, uint8_t len) {
 			if (!isHost) break;
 			if(zoomState == ZOOM_IDLE) // don't actuate pan/tilt if zoom is active
 			{
-				actuatePanTilt((uint8_t)camIdx, tiltDownPin[camIdx]);
+				actuatePanTilt(tiltDownPin[camIdx]);
 			}
   		// Acknowledge received command
 			sendAckCmplt();
       break;
-
-    if (!isHost) break;
 		case CMD_PAN_STOP:
+			if (!isHost) break;
 			if(zoomState == ZOOM_IDLE) // don't actuate pan/tilt if zoom is active
 			{
 				releasePanTilt((uint8_t)camIdx);
@@ -960,7 +945,7 @@ void loop() {
 	if ((zoomState == ZOOM_ACTIVE || zoomState == ZOOM_STOP) && !lancBitBangActive && lancCmdReceived) {
     // If we are not currently injecting and no new host command arrived,
     // send another zoom command for the next frame.
-		queueLancCommand(b1, b2);	
+		queueLancCommand();	
 	}
 
 	// Run bit-bang engine if active
@@ -1034,12 +1019,5 @@ void initHardware() {
         break;
       }
     }
-  }
-}
-
-void flushSerialBuffer() {
-  // flush the serial input buffer
-  while (Serial.available() > 0) {
-    Serial.read();
   }
 }
