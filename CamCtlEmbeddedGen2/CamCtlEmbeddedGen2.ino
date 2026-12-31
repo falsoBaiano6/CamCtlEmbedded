@@ -153,6 +153,12 @@ const uint8_t allPanTiltPins[] = {
   CAM3_PAN_LEFT, CAM3_PAN_RIGHT, CAM3_TILT_UP, CAM3_TILT_DOWN
 };
 
+// Symbolic physical LANC ports supported by the daughtercard hardware
+constexpr int8_t LANC_PORT_NONE = -1;
+constexpr int8_t LANC_PORT_A    = 0;   // Physical LANC port 0
+constexpr int8_t LANC_PORT_B    = 2;   // Physical LANC port 2
+
+
 const uint8_t rolePin = ROLE_PIN;
 bool isHost = true;
 WiFiServer server(5000);
@@ -173,6 +179,7 @@ const char* AP_PASS = "12345678";
 const IPAddress HOST_IP(192, 168, 4, 1);
 const uint16_t TCP_PORT = 5000;
 
+unsigned long lastServerPollMs  = 0;
 unsigned long lastWifiAttemptMs = 0;
 unsigned long lastTcpAttemptMs  = 0;
 
@@ -205,6 +212,28 @@ enum ZoomState {
     ZOOM_IDLE,
     ZOOM_ACTIVE,
 		ZOOM_STOP
+};
+
+// ─── Zoom Local/Satellite/None configuration ──────────────────
+enum ZoomNode : uint8_t {
+    ZOOM_NONE      = 0, // Camera has no zoom hardware
+    ZOOM_LOCAL     = 1, // Zoom wired directly to Host daughtercard
+    ZOOM_SATELLITE = 2  // Zoom forwarded over Wi-Fi to Satellite daughtercard
+};
+
+struct CameraZoomConfig {
+  ZoomNode node;       // Which controller drives this camera's zoom
+  int8_t   lancPort;   // Which physical LANC port on that controller (0 or 2)
+};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// SINGLE CONFIGURATION CONSTRUCT (Edit only this table to change camera layout)
+// Index 0 = Cam 1 | Index 1 = Cam 2 | Index 2 = Cam 3
+// ═════════════════════════════════════════════════════════════════════════════
+const CameraZoomConfig zoomConfig[NUM_CAMERAS] = {
+  { ZOOM_SATELLITE, LANC_PORT_A },    // Cam 1 -> Satellite node, physical port 0
+  { ZOOM_NONE,      LANC_PORT_NONE }, // Cam 2 -> Pan/Tilt only
+  { ZOOM_LOCAL,     LANC_PORT_B }     // Cam 3 -> Host node, physical port 2
 };
 
 volatile ZoomState zoomState = ZOOM_IDLE;
@@ -596,6 +625,105 @@ void ackDataChar() {
   }
 }
 
+void sendAckCmplt() {
+  if (isHost) {
+    Serial.println(rxAckCmplt);
+  } else if (satClient && satClient.connected()) {
+    satClient.println(rxAckCmplt);
+  }
+}
+
+bool sendAndAwaitAck(uint8_t byteToSend, unsigned long timeoutMs = 80) {
+    satClient.write(byteToSend);
+
+    unsigned long start = millis();
+    while (satClient.available() == 0) {
+        if (!satClient.connected() || (millis() - start >= timeoutMs)) {
+            return false;
+        }
+    }
+    satClient.read(); // Consume Satellite's ACK byte
+    return true;
+}
+
+bool forwardFrameToSatellite(const char* buf, uint8_t len) {
+    if (!satClient || !satClient.connected()) {
+        return false;
+    }
+
+    // Drain any stale bytes before starting a new frame
+    while (satClient.available() > 0) {
+        satClient.read();
+    }
+
+    // 1. Send STX and wait for ackStartMarker()
+    if (!sendAndAwaitAck(STX)) return false;
+
+    // 2. Send CamId, Cmd, and Data chars, waiting for each ACK
+    for (uint8_t i = 0; i < len; i++) {
+        if (!sendAndAwaitAck((uint8_t)buf[i])) return false;
+    }
+
+    // 3. Send ETX and wait for ackEndMarker() (triggers processCommand on Satellite)
+    if (!sendAndAwaitAck(ETX)) return false;
+
+    return true;
+}
+
+void maintainHostServer() {
+  // Fast path: Satellite is already connected
+  if (satClient && satClient.connected()) {
+    return;
+  }
+
+  // Throttle server.available() SPI polling to every 100 ms when waiting for Satellite
+  unsigned long now = millis();
+  if (now - lastServerPollMs >= 100) {
+    lastServerPollMs = now;
+    WiFiClient incoming = server.available();
+    if (incoming) {
+      if (satClient) {
+        satClient.stop(); // Release any stale socket slot on ESP32-S3
+      }
+      satClient = incoming;
+    }
+  }
+}
+
+void maintainSatelliteLink() {
+  // Fast path: Wi-Fi associated and TCP socket open
+  if (WiFi.status() == WL_CONNECTED && satClient.connected()) {
+    return;
+  }
+
+  // Fail-safe: halt any active zoom immediately if Wi-Fi or TCP drops
+  if (zoomState != ZOOM_IDLE) {
+    zoomIdle();
+  }
+
+  unsigned long now = millis();
+
+  // Stage A: Re-associate with Host Access Point if Wi-Fi dropped
+  if (WiFi.status() != WL_CONNECTED) {
+    if (satClient) {
+      satClient.stop();
+    }
+    if (now - lastWifiAttemptMs >= 3000) {
+      lastWifiAttemptMs = now;
+      WiFi.begin(AP_SSID, AP_PASS);
+    }
+    return;
+  }
+
+  // Stage B: Wi-Fi is up, open TCP socket to Host
+  if (!satClient.connected()) {
+    if (now - lastTcpAttemptMs >= 1000) {
+      lastTcpAttemptMs = now;
+      satClient.setConnectionTimeout(500);
+      satClient.connect(HOST_IP, TCP_PORT);
+    }
+  }
+}
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // COMMAND FRAME PARSING ROUTINE
@@ -679,16 +807,14 @@ void processCommand(const char* buf, uint8_t len) {
 
   // --- Byte 0: camera ID ---
   char camChar = buf[0];
-  volatile int8_t camIdx = 0;
+  volatile int8_t camIdx = -1;
   
   if      (camChar == cam1Id) camIdx = 0;
   else if (camChar == cam2Id) camIdx = 1;
   else if (camChar == cam3Id) camIdx = 2;
 
-  if ((camIdx >= NUM_CAMERAS) 
-  ||
-  (camIdx < 0)) {
-    Serial.println("ERR:CAMID");
+  if (camIdx < 0 || camIdx >= NUM_CAMERAS) {
+    if (isHost) Serial.println("ERR:CAMID");
     return;
   }
 
@@ -701,42 +827,47 @@ void processCommand(const char* buf, uint8_t len) {
   switch (cmd) {
 
     case CMD_PAN_LEFT:
+			if (!isHost) break;
 			if(zoomState == ZOOM_IDLE) // don't actuate pan/tilt if zoom is active
 			{
 				actuatePanTilt((uint8_t)camIdx, panLeftPin[camIdx]);
 			}
   		// Acknowledge received command
-			Serial.println(rxAckCmplt);
+			sendAckCmplt();
       break;
 
     case CMD_PAN_RIGHT:
+			if (!isHost) break;
 			if(zoomState == ZOOM_IDLE) // don't actuate pan/tilt if zoom is active
 			{
 				actuatePanTilt((uint8_t)camIdx, panRightPin[camIdx]);
 			}
   		// Acknowledge received command
-			Serial.println(rxAckCmplt);
+			sendAckCmplt();
       break;
 
     case CMD_TILT_UP:
+			if (!isHost) break;
 			if(zoomState == ZOOM_IDLE) // don't actuate pan/tilt if zoom is active
 			{
 				actuatePanTilt((uint8_t)camIdx, tiltUpPin[camIdx]);
 			}
   		// Acknowledge received command
-			Serial.println(rxAckCmplt);
+			sendAckCmplt();
       break;
 
     case CMD_TILT_DOWN:
+			if (!isHost) break;
 			if(zoomState == ZOOM_IDLE) // don't actuate pan/tilt if zoom is active
 			{
 				actuatePanTilt((uint8_t)camIdx, tiltDownPin[camIdx]);
 			}
   		// Acknowledge received command
-			Serial.println(rxAckCmplt);
+			sendAckCmplt();
       break;
 
-    case CMD_PAN_STOP:
+    if (!isHost) break;
+		case CMD_PAN_STOP:
 			if(zoomState == ZOOM_IDLE) // don't actuate pan/tilt if zoom is active
 			{
 				releasePanTilt((uint8_t)camIdx);
@@ -744,66 +875,58 @@ void processCommand(const char* buf, uint8_t len) {
 		  // For safety, terminate Zoom in case it's still active
 			zoomIdle();
   		// Acknowledge received command
-			Serial.println(rxAckCmplt);
+			sendAckCmplt();
       break;
 
     case CMD_ZOOM:
+		case CMD_ZOOM_STOP: {
 		
       // Expect 2 more hex bytes in buf[2..3] and buf[4..5] (spaces optional)
       // Strip spaces to collect hex chars
 			// Only applies to CAM1 or CAM3
-			processLancCmd(buf, len);				
-			lancCmdReceived = true;
-			zoomStart();
-			// Acknowledge received command
-			Serial.println(rxAckCmplt);
-      break;
 			
-    case CMD_ZOOM_STOP:
-		
-			processLancCmd(buf, len);				
-		  // Intentional zoom termination:
-		  zoomStop();
-  		// Acknowledge received command
-			Serial.println(rxAckCmplt);
+      const CameraZoomConfig& cfg = zoomConfig[camIdx];
+			
+      if (isHost) {
+        if (cfg.node == ZOOM_SATELLITE) {
+					forwardFrameToSatellite(buf, len);
+					// Forward complete frame (<CamId Z ...> or Zoom Stop) to Satellite;
+          // forwardFrameToSatellite() will relay the Satellite's rxAckCmplt to Serial.
+          break;
+				}
+      } if (cfg.node == ZOOM_NONE || cfg.lancPort == LANC_PORT_NONE) {
+				// This should never get called if the host app is constructed properly
+  			sendAckCmplt();	// NOOP acknowledgment so PC handshake completes	
+				break;
+			} else { 
+				// Satellite Role: safety check that this camera is assigned to Satellite
+        if (cfg.node != ZOOM_SATELLITE || cfg.lancPort == LANC_PORT_NONE) {
+          sendAckCmplt();
+          break;
+        }
+	    }
+	 
+      
+      // Select symbolic physical LANC port (0 or 2) from the single config table
+      selectLancChannel(cfg.lancPort);
+      
+
+			lancCmdReceived = true;
+      processLancCmd(buf, len);
+			
+      if (cmd == CMD_ZOOM) {
+        zoomStart();
+      } else {
+        zoomStop();
+      }			// Acknowledge received command
+			sendAckCmplt();
       break;
+		}
 
     default:
-      Serial.println("ERR:CMD");
+      if (isHost) Serial.println("ERR:CMD");
       break;
-  }
-}
-
-void maintainSatelliteLink() {
-  // Fast path: everything is up
-  if (WiFi.status() == WL_CONNECTED && satClient.connected()) {
-    return;
-  }
-
-  // Link is down: guarantee camera zoom is stopped
-  zoomStop();
-
-  unsigned long now = millis();
-
-  // Stage A: Re-associate with Host Access Point if Wi-Fi dropped
-  if (WiFi.status() != WL_CONNECTED) {
-    if (satClient) {
-      satClient.stop(); // Release stale socket descriptor on ESP32-S3
-    }
-    if (now - lastWifiAttemptMs >= 3000) {
-      lastWifiAttemptMs = now;
-      WiFi.begin(AP_SSID, AP_PASS);
-    }
-    return; // Wait until Wi-Fi associates before attempting TCP
-  }
-
-  // Stage B: Wi-Fi is connected, re-open TCP socket to Host
-  if (!satClient.connected()) {
-    if (now - lastTcpAttemptMs >= 1000) {
-      lastTcpAttemptMs = now;
-      satClient.setConnectionTimeout(500); // Optional: cap connect() block at 500 ms
-      satClient.connect(HOST_IP, TCP_PORT);
-    }
+      
   }
 }
 
