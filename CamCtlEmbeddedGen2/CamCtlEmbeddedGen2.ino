@@ -176,7 +176,10 @@ char incomingChar = '\0';
 const char* AP_SSID = "LANC_BRIDGE";
 const char* AP_PASS = "12345678";
 const IPAddress HOST_IP(192, 168, 4, 1);
-const uint16_t TCP_PORT = 5000;
+const IPAddress SAT_IP(192, 168, 4, 2);
+IPAddress satIp(192, 168, 4, 2); // Updated dynamically when Satellite sends 'H' or ACK
+const uint16_t  UDP_PORT = 5000;
+WiFiUDP udp;
 
 unsigned long lastServerPollMs  = 0;
 unsigned long lastWifiAttemptMs = 0;
@@ -186,7 +189,8 @@ unsigned long lastTcpAttemptMs  = 0;
 uint32_t satZoomStartMs = 0;
 const uint32_t SAT_ZOOM_WATCHDOG_MS = 2500; // Safety auto-stop if Stop packet ever lost
 
-
+volatile bool commServicedThisFrame = false;
+volatile bool ignoreNextEdge = false;
 
 // ─────────────────────────────────────────────────────────────
 // State Machine States
@@ -272,7 +276,7 @@ uint8_t b2 = 0;
 volatile bool    lancCmdReceived = false;   
 
 // ─── Serial receive buffer ────────────────────────────────────────────────────
-#define RX_DATA_BUF_SIZE 8
+#define RX_DATA_BUF_SIZE 16
 static char  rxDataBuf[RX_DATA_BUF_SIZE];
 static uint8_t rxDataLen = 0;
 
@@ -384,6 +388,13 @@ void processLancCmd(const char* buf, uint8_t len) {
 void lancTriggerISR() {
 	uint32_t nowCycles = DWT->CYCCNT; // Capture exact start-bit hardware cycle immediately
 	uint32_t now = micros();
+
+  // Discard the single latched self-edge caused by our own txPin driving '1' bits
+  if (ignoreNextEdge) {
+      ignoreNextEdge = false;
+      return;
+  }
+
 	static uint32_t lastEdge = 0;
 	uint32_t gap = now - lastEdge;
 	
@@ -392,7 +403,8 @@ void lancTriggerISR() {
 	lastEdge = now;
 
 	if (activeCam < 0) return;
-	
+
+
   if(zoomState == ZOOM_ACTIVE || zoomState == ZOOM_STOP) {
 	switch (lancState) {
 
@@ -402,9 +414,9 @@ void lancTriggerISR() {
 					currentByte     = 0;
 					lancStartTime   = now;
           lancStartCycles = nowCycles;
-					frameStartMs    = millis();
+         	frameStartMs    = millis();
+        	commServicedThisFrame = false;
 					lancState       = BYTE0_START;
-					
 			}
 			break;
 			
@@ -464,8 +476,11 @@ void injectByte(uint8_t byteIndex) {
     }
 
     // Release bus for stop bit
-    digitalWrite(C.txPin, LOW);
+    digitalWrite(C.txPin, LOW);    // If we transmitted any '1' bits (bus pulled LOW), our own rxPin latched
 
+    // a falling-edge interrupt that will fire immediately upon interrupts().
+    ignoreNextEdge = (b != 0);
+	
     interrupts();
 }
 
@@ -556,8 +571,10 @@ void processLancBitBang() {
 // ═══════════════════════════════════════════════════════════════════════════════
 void serviceComm() {
   if (isHost) {
-    maintainHostServer();
-
+		if (udp.parsePacket() > 0) {
+      satIp = udp.remoteIP();
+      while (udp.available()) udp.read();
+    }
     while (Serial.available() > 0) {
       incomingChar = (char)Serial.read();
       parseCmdInput();
@@ -566,39 +583,31 @@ void serviceComm() {
   }
 
   // ── Satellite Role ──
-  // Only run Wi-Fi/TCP link maintenance when zoom is IDLE (avoids SPI stalls mid-frame)
-  if (zoomState == ZOOM_IDLE) {
-    maintainSatelliteLink();
-    if (!satClient || !satClient.connected()) {
-      return;
-    }
-  } else {
-    // Safety watchdog: force zoomIdle() if active zoom runs past max expected duration
+  if (zoomState != ZOOM_IDLE) {
     if (millis() - satZoomStartMs >= SAT_ZOOM_WATCHDOG_MS) {
       zoomIdle();
       return;
     }
   }
-	
-  // Read any incoming burst bytes (<1Z ...> or <1Y ...>) immediately
-  while (satClient.available() > 0) {
-    char c = (char)satClient.read();
 
-    if (c == STX) {
-      rxDataLen = 0;
-      memset(rxDataBuf, 0, sizeof(rxDataBuf));
-    } else if (c == ETX) {
-      // Complete frame received from Host: execute directly without per-char ACKs
-      processCommand(rxDataBuf, rxDataLen);
-      rxDataLen = 0;
-    } else {
-      if (rxDataLen < RX_DATA_BUF_SIZE - 1) {
-        rxDataBuf[rxDataLen++] = c;
-        rxDataBuf[rxDataLen]   = '\0';
+  int packetSize = udp.parsePacket();
+  if (packetSize > 0) {
+    while (udp.available() > 0) {
+      char c = (char)udp.read();
+      if (c == STX) {
+        rxDataLen = 0;
+        memset(rxDataBuf, 0, sizeof(rxDataBuf));
+      } else if (c == ETX) {
+        processCommand(rxDataBuf, rxDataLen);
+        rxDataLen = 0;
+      } else {
+        if (rxDataLen < RX_DATA_BUF_SIZE - 1) {
+          rxDataBuf[rxDataLen++] = c;
+          rxDataBuf[rxDataLen]   = '\0';
+        }
       }
     }
-  }
-}
+  }}
 
 void ackStartMarker() {
   if(isHost) {
@@ -643,8 +652,10 @@ void ackDataChar() {
 void sendAckCmplt() {
   if (isHost) {
     Serial.println(rxAckCmplt);
-  } else if (satClient && satClient.connected()) {
-    satClient.println(rxAckCmplt);
+  } else {
+    udp.beginPacket(HOST_IP, UDP_PORT);
+    udp.write((uint8_t)rxAckCmplt);
+    udp.endPacket();
   }
 }
 
@@ -666,42 +677,35 @@ bool sendAndAwaitAck(uint8_t byteToSend, unsigned long timeoutMs = 80) {
 // Sends complete <...> frame in one burst and relays Satellite's rxAckCmplt line
 // ═══════════════════════════════════════════════════════════════════════════════
 bool forwardFrameToSatellite(const char* buf, uint8_t len) {
-  if (!satClient || !satClient.connected()) {
-    Serial.println("ERR:SAT_OFFLINE");
-    return false;
-  }
+  uint8_t pkt[RX_DATA_BUF_SIZE + 4];
+  uint8_t pktLen = 0;
+  pkt[pktLen++] = (uint8_t)STX;
+  memcpy(&pkt[pktLen], buf, len);
+  pktLen += len;
+  pkt[pktLen++] = (uint8_t)ETX;
 
-  // 1. Drain any stale bytes before sending the command burst
-  while (satClient.available() > 0) {
-    satClient.read();
-  }
-
-  // 2. Transmit <buf> in a single burst (no per-character ACKs on Satellite)
-  satClient.write((uint8_t)STX);
-  satClient.write((const uint8_t*)buf, len);
-  satClient.write((uint8_t)ETX);
-
-  // 3. Wait up to 150 ms for Satellite's processCommand() -> sendAckCmplt() ('%\r\n')
-  unsigned long startWait = millis();
-  char replyBuf[16];
-  uint8_t replyLen = 0;
-
-  while (millis() - startWait < 150) {
-    while (satClient.available() > 0) {
-      char c = (char)satClient.read();
-      if (replyLen < sizeof(replyBuf) - 1) {
-        replyBuf[replyLen++] = c;
-        replyBuf[replyLen]   = '\0';
-      }
-      if (c == '\n') {
-        // Relay exact rxAckCmplt line back to PC over USB Serial
-        Serial.print(replyBuf);
-        return true;
-      }
+  // Try up to 4 times (50 ms per attempt = 200 ms max) for guaranteed delivery
+  for (uint8_t attempt = 0; attempt < 4; attempt++) {
+    // Drain any stale UDP packets
+    while (udp.parsePacket() > 0) {
+      while (udp.available()) udp.read();
     }
-    if (!satClient.connected()) {
-      Serial.println("ERR:SAT_DROP");
-      return false;
+
+    udp.beginPacket(SAT_IP, UDP_PORT);
+    udp.write(pkt, pktLen);
+    udp.endPacket();
+
+    unsigned long startWait = millis();
+    while (millis() - startWait < 50) {
+      int packetSize = udp.parsePacket();
+      if (packetSize > 0) {
+        char reply = (char)udp.read();
+        while (udp.available()) udp.read(); // flush remainder
+        if (reply == rxAckCmplt) {
+          Serial.println(rxAckCmplt);
+          return true;
+        }
+      }
     }
   }
 
@@ -727,43 +731,6 @@ void maintainHostServer() {
         satClient.stop(); // Release any stale socket slot on ESP32-S3
       }
       satClient = incoming;
-    }
-  }
-}
-
-void maintainSatelliteLink() {
-  // Fast path: Wi-Fi associated and TCP socket open
-  if (WiFi.status() == WL_CONNECTED && satClient.connected()) {
-    return;
-  }
-
-  // Fail-safe: halt any active zoom immediately if Wi-Fi or TCP drops
-  if (zoomState != ZOOM_IDLE) {
-    zoomIdle();
-  }
-
-  unsigned long now = millis();
-
-  // Stage A: Re-associate with Host Access Point if Wi-Fi dropped
-  if (WiFi.status() != WL_CONNECTED) {
-    if (satClient) {
-      satClient.stop();
-    }
-    if (now - lastWifiAttemptMs >= 3000) {
-      lastWifiAttemptMs = now;
-      WiFi.begin(AP_SSID, AP_PASS);
-    }
-    return;
-  }
-
-  // Stage B: Wi-Fi is up, open TCP socket to Host
-  if (!satClient.connected()) {
-    if (now - lastTcpAttemptMs >= 1000) {
-      lastTcpAttemptMs = now;
-      satClient.setConnectionTimeout(500);
-      if (satClient.connect(HOST_IP, TCP_PORT)) {
-        satClient.write('H'); // Triggers Host's server.available() on reconnect
-      }
     }
   }
 }
@@ -974,16 +941,23 @@ void processCommand(const char* buf, uint8_t len) {
 }
 
 bool isSafeCommWindow() {
-    if (zoomState == ZOOM_IDLE) {
-        return true; // Zoom inactive: full speed Wi-Fi & Serial allowed
-    }
-    if (lancState != SEARCHING_SYNC) {
-        return false; // Actively inside Byte 0 or Byte 1
-    }
-    uint32_t elapsedFrameMs = millis() - frameStartMs;
-    // Bytes 0..7 finish by ~10.5 ms; next frame sync arrives around ~16.6 ms.
-    // Open a clean 4 ms window from 11 ms to 15 ms for Wi-Fi / Serial housekeeping.
-    return (elapsedFrameMs >= 10 && elapsedFrameMs <= 15);
+  if (zoomState == ZOOM_IDLE) {
+    return true; // Zoom inactive: full speed Wi-Fi & Serial allowed
+  }
+  uint32_t elapsedFrameMs = millis() - frameStartMs;
+
+  // Fail-safe: if > 20 ms elapsed without a new frame sync, NEVER lock out serviceComm()!
+  if (elapsedFrameMs > 20) {
+    return true;
+  }
+
+  // Run serviceComm() STRICTLY ONCE per LANC frame, right after Byte 7 finishes (~10.5 ms)
+  if (lancState == SEARCHING_SYNC && !commServicedThisFrame && elapsedFrameMs >= 11) {
+    commServicedThisFrame = true;
+    return true;
+  }
+
+  return false;
 }
 
 
@@ -1033,20 +1007,19 @@ void initHardware() {
     uint32_t t = millis();
     while (!Serial && (millis() - t < 3000));
 
-    WiFi.config(HOST_IP);
-    if (WiFi.beginAP(AP_SSID, AP_PASS) != WL_AP_LISTENING) {
-      Serial.println("ERR:AP_START");
-    }
-    server.begin();
+    WiFi.beginAP(AP_SSID, AP_PASS);
+    delay(1000); // Allow ESP32-S3 AP interface to finish bringing up 192.168.4.1
+    udp.begin(UDP_PORT);
   } else {
-    // Satellite connects immediately without waiting for USB Serial
     WiFi.begin(AP_SSID, AP_PASS);
     while (WiFi.status() != WL_CONNECTED) {
       delay(250);
     }
-		if (satClient.connect(HOST_IP, TCP_PORT)) {
-    satClient.write('H'); // Triggers Host's server.available() immediately
-    }
+    udp.begin(UDP_PORT);
+    // Send a 1-byte registration packet so Host learns Satellite's exact IP via udp.remoteIP()
+    udp.beginPacket(HOST_IP, UDP_PORT);
+    udp.write((uint8_t)'H');
+    udp.endPacket();
 	}
   
   // initialize PAN/TILT signals (Host only, or safe default LOW on both)
