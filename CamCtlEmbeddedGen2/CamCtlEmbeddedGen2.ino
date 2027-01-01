@@ -182,6 +182,12 @@ unsigned long lastServerPollMs  = 0;
 unsigned long lastWifiAttemptMs = 0;
 unsigned long lastTcpAttemptMs  = 0;
 
+// Track when active zoom started on Satellite for a hard safety watchdog
+uint32_t satZoomStartMs = 0;
+const uint32_t SAT_ZOOM_WATCHDOG_MS = 2500; // Safety auto-stop if Stop packet ever lost
+
+
+
 // ─────────────────────────────────────────────────────────────
 // State Machine States
 // ─────────────────────────────────────────────────────────────
@@ -560,12 +566,21 @@ void serviceComm() {
   }
 
   // ── Satellite Role ──
-  maintainSatelliteLink();
-
-  if (!satClient || !satClient.connected()) {
-    return;
+  // Only run Wi-Fi/TCP link maintenance when zoom is IDLE (avoids SPI stalls mid-frame)
+  if (zoomState == ZOOM_IDLE) {
+    maintainSatelliteLink();
+    if (!satClient || !satClient.connected()) {
+      return;
+    }
+  } else {
+    // Safety watchdog: force zoomIdle() if active zoom runs past max expected duration
+    if (millis() - satZoomStartMs >= SAT_ZOOM_WATCHDOG_MS) {
+      zoomIdle();
+      return;
+    }
   }
-
+	
+  // Read any incoming burst bytes (<1Z ...> or <1Y ...>) immediately
   while (satClient.available() > 0) {
     char c = (char)satClient.read();
 
@@ -942,6 +957,7 @@ void processCommand(const char* buf, uint8_t len) {
       processLancCmd(buf, len);
 			
       if (cmd == CMD_ZOOM) {
+				satZoomStartMs = millis();
         zoomStart();
       } else {
         zoomStop();
@@ -967,7 +983,7 @@ bool isSafeCommWindow() {
     uint32_t elapsedFrameMs = millis() - frameStartMs;
     // Bytes 0..7 finish by ~10.5 ms; next frame sync arrives around ~16.6 ms.
     // Open a clean 4 ms window from 11 ms to 15 ms for Wi-Fi / Serial housekeeping.
-    return (elapsedFrameMs >= 11 && elapsedFrameMs <= 15);
+    return (elapsedFrameMs >= 10 && elapsedFrameMs <= 15);
 }
 
 
