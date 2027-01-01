@@ -1030,7 +1030,8 @@ void initHardware() {
     }
 		if (satClient.connect(HOST_IP, TCP_PORT)) {
     satClient.write('H'); // Triggers Host's server.available() immediately
-  }
+    }
+	}
   
   // initialize PAN/TILT signals (Host only, or safe default LOW on both)
 	releaseAllPanTilt();
