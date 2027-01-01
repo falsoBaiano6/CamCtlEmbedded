@@ -283,12 +283,14 @@ void zoomIdle()		{ zoomState = ZOOM_IDLE; }
 void selectLancChannel(int idx) {
     activeCam = idx;   // 0..2 or -1 for inactive
 
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < NUM_CAMERAS; i++) {
         lanc[i].active = (i == idx);
         lanc[i].state  = SEARCHING_SYNC;
         lanc[i].statusByteIdx = 2;
         lanc[i].statusBitIdx  = 0;
-        digitalWrite(lanc[i].txPin, LOW);  // idle
+				if (lancCmdPin[i] != NULL_PIN) {
+          digitalWrite(lanc[i].txPin, LOW);  // idle
+				}
     }
 }
 
@@ -548,25 +550,37 @@ void processLancBitBang() {
 // ═══════════════════════════════════════════════════════════════════════════════
 void serviceComm() {
   if (isHost) {
-    // Accept or refresh satellite connection if needed
-    if (!satClient || !satClient.connected()) {
-      WiFiClient incoming = server.available();
-      if (incoming) {
-        satClient = incoming;
-      }
-    }
-    while (Serial.available()) {
+    maintainHostServer();
+
+    while (Serial.available() > 0) {
       incomingChar = (char)Serial.read();
       parseCmdInput();
     }
-  } else {
-    // Satellite mode: treat TCP client identically to Serial
-    if (!satClient.connected()) {
-      satClient.connect(IPAddress(192, 168, 4, 1), 5000);
-    }
-    while (satClient.available() > 0) {
-      incomingChar = (char)satClient.read();
-      parseCmdInput();
+    return;
+  }
+
+  // ── Satellite Role ──
+  maintainSatelliteLink();
+
+  if (!satClient || !satClient.connected()) {
+    return;
+  }
+
+  while (satClient.available() > 0) {
+    char c = (char)satClient.read();
+
+    if (c == STX) {
+      rxDataLen = 0;
+      memset(rxDataBuf, 0, sizeof(rxDataBuf));
+    } else if (c == ETX) {
+      // Complete frame received from Host: execute directly without per-char ACKs
+      processCommand(rxDataBuf, rxDataLen);
+      rxDataLen = 0;
+    } else {
+      if (rxDataLen < RX_DATA_BUF_SIZE - 1) {
+        rxDataBuf[rxDataLen++] = c;
+        rxDataBuf[rxDataLen]   = '\0';
+      }
     }
   }
 }
@@ -632,28 +646,52 @@ bool sendAndAwaitAck(uint8_t byteToSend, unsigned long timeoutMs = 80) {
     return true;
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════
+// HOST -> SATELLITE FRAME FORWARDER
+// Sends complete <...> frame in one burst and relays Satellite's rxAckCmplt line
+// ═══════════════════════════════════════════════════════════════════════════════
 bool forwardFrameToSatellite(const char* buf, uint8_t len) {
-    if (!satClient || !satClient.connected()) {
-        return false;
-    }
+  if (!satClient || !satClient.connected()) {
+    Serial.println("ERR:SAT_OFFLINE");
+    return false;
+  }
 
-    // Drain any stale bytes before starting a new frame
+  // 1. Drain any stale bytes before sending the command burst
+  while (satClient.available() > 0) {
+    satClient.read();
+  }
+
+  // 2. Transmit <buf> in a single burst (no per-character ACKs on Satellite)
+  satClient.write((uint8_t)STX);
+  satClient.write((const uint8_t*)buf, len);
+  satClient.write((uint8_t)ETX);
+
+  // 3. Wait up to 150 ms for Satellite's processCommand() -> sendAckCmplt() ('%\r\n')
+  unsigned long startWait = millis();
+  char replyBuf[16];
+  uint8_t replyLen = 0;
+
+  while (millis() - startWait < 150) {
     while (satClient.available() > 0) {
-        satClient.read();
+      char c = (char)satClient.read();
+      if (replyLen < sizeof(replyBuf) - 1) {
+        replyBuf[replyLen++] = c;
+        replyBuf[replyLen]   = '\0';
+      }
+      if (c == '\n') {
+        // Relay exact rxAckCmplt line back to PC over USB Serial
+        Serial.print(replyBuf);
+        return true;
+      }
     }
-
-    // 1. Send STX and wait for ackStartMarker()
-    if (!sendAndAwaitAck(STX)) return false;
-
-    // 2. Send CamId, Cmd, and Data chars, waiting for each ACK
-    for (uint8_t i = 0; i < len; i++) {
-        if (!sendAndAwaitAck((uint8_t)buf[i])) return false;
+    if (!satClient.connected()) {
+      Serial.println("ERR:SAT_DROP");
+      return false;
     }
+  }
 
-    // 3. Send ETX and wait for ackEndMarker() (triggers processCommand on Satellite)
-    if (!sendAndAwaitAck(ETX)) return false;
-
-    return true;
+  Serial.println("ERR:SAT_TIMEOUT");
+  return false;
 }
 
 void maintainHostServer() {
@@ -666,7 +704,9 @@ void maintainHostServer() {
   unsigned long now = millis();
   if (now - lastServerPollMs >= 100) {
     lastServerPollMs = now;
-    WiFiClient incoming = server.available();
+    // server.accept() catches newly connected clients immediately,
+    // even before they transmit their first byte!
+    WiFiClient incoming = server.accept();
     if (incoming) {
       if (satClient) {
         satClient.stop(); // Release any stale socket slot on ESP32-S3
@@ -706,7 +746,9 @@ void maintainSatelliteLink() {
     if (now - lastTcpAttemptMs >= 1000) {
       lastTcpAttemptMs = now;
       satClient.setConnectionTimeout(500);
-      satClient.connect(HOST_IP, TCP_PORT);
+      if (satClient.connect(HOST_IP, TCP_PORT)) {
+        satClient.write('H'); // Triggers Host's server.available() on reconnect
+      }
     }
   }
 }
@@ -971,34 +1013,38 @@ void initHardware() {
   Serial.begin(115200);
 
   if (isHost) {
-    WiFi.beginAP("LANC_BRIDGE", "12345678");
+    // Wait for PC USB port ONLY on Host
+    uint32_t t = millis();
+    while (!Serial && (millis() - t < 3000));
+
+    WiFi.config(HOST_IP);
+    if (WiFi.beginAP(AP_SSID, AP_PASS) != WL_AP_LISTENING) {
+      Serial.println("ERR:AP_START");
+    }
     server.begin();
   } else {
-    WiFi.begin("LANC_BRIDGE", "12345678");
-    while (WiFi.status() != WL_CONNECTED) { delay(250); }
-    satClient.connect(IPAddress(192, 168, 4, 1), 5000);
+    // Satellite connects immediately without waiting for USB Serial
+    WiFi.begin(AP_SSID, AP_PASS);
+    while (WiFi.status() != WL_CONNECTED) {
+      delay(250);
+    }
+		if (satClient.connect(HOST_IP, TCP_PORT)) {
+    satClient.write('H'); // Triggers Host's server.available() immediately
   }
   
-  delay(2500); 
-  // Wait for host to open port (native USB)
-  uint32_t t = millis();
-  while (!Serial && (millis() - t < 5000));
-
-  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk; // Enable trace block
-  DWT->CYCCNT = 0;                                // Reset cycle counter
-  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;            // Start 48 MHz cycle counter
-
-  // initialize PAN/TILT signals
+  // initialize PAN/TILT signals (Host only, or safe default LOW on both)
 	releaseAllPanTilt();
 
 	lanc[0] = {CAM1_LANC_SIG_IN, CAM1_LANC_CMD_OUT, micros(), false, false, {0}, {0}, 0, 0, SEARCHING_SYNC};
 	lanc[2] = {CAM3_LANC_SIG_IN, CAM3_LANC_CMD_OUT, micros(), false, false, {0}, {0}, 0, 0, SEARCHING_SYNC};
 		
-	// initialize LANC signals
-	for (int i = 0; i < 3; i++) {
+	// Initialize ONLY valid LANC ports (skip index 1 which has no LANC hardware)
+	for (int i = 0; i < NUM_CAMERAS; i++) {
+		if (lancCmdPin[i] != NULL_PIN && lancSigPin[i] != NULL_PIN) {
 			pinMode(lanc[i].rxPin, INPUT);
 			pinMode(lanc[i].txPin, OUTPUT);
 			digitalWrite(lanc[i].txPin, LOW);
+		}
 	}
   
 	attachInterrupt(digitalPinToInterrupt(lanc[0].rxPin), lancTriggerISR0, FALLING);
@@ -1011,12 +1057,16 @@ void initHardware() {
 	
   // --- Host handshake ---
   // Wait for HostListeningCode '!'
-  while (true) {
-    if (Serial.available()) {
-      char c = (char)Serial.read();
-      if (c == HostListeningCode) {
-        Serial.println("Arduino LANC to USB-serial interface v1.0");
-        break;
+  if(isHost) {
+    while (true) {
+      // Keep accepting Satellite connection while waiting for PC '!' handshake!
+      maintainHostServer();
+      if (Serial.available()) {
+        char c = (char)Serial.read();
+        if (c == HostListeningCode) {
+          Serial.println("Arduino LANC to USB-serial interface v1.0");
+          break;
+        }
       }
     }
   }
